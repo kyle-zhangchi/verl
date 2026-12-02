@@ -141,6 +141,20 @@ def export_kimi_packed_local_param(name: str, param: DTensor, device, rollout_la
         raise ValueError("Kimi packed export requires rollout EP=TP*DP>0 and PP=1")
 
     placements = param.placements
+    # On-demand low-precision all-gather shards complete experts on both EP and eFSDP.
+    # Materialize the trainer's BF16 master shard before the independent rollout quantizer.
+    from fsdp_turbo.quantization.core.pre_quant_weight import PreQuantWeight
+
+    local = param.to_local()
+    if isinstance(local, PreQuantWeight):
+        param = DTensor.from_local(
+            local._tensor, param.device_mesh, placements,
+            shape=param.shape, stride=param.stride(), run_check=False,
+        )
+    if sum(isinstance(p, Shard) and p.dim == 0 for p in placements) > 1:
+        ep_axis = param.device_mesh.mesh_dim_names.index("ep")
+        placements = tuple(p if i == ep_axis else Replicate() for i, p in enumerate(placements))
+        param = param.to(device, non_blocking=True).redistribute(param.device_mesh, placements)
     expert_dims = [
         index for index, placement in enumerate(placements) if isinstance(placement, Shard) and placement.dim == 0
     ]
