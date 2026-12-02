@@ -1080,6 +1080,7 @@ class FSDPEngine(BaseEngine):
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
         tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
         :meth:`get_per_tensor_param_delta_shard`. Non-LoRA base path only."""
+        self._reject_quantized_shard_export()
 
         # FSDP1's (SHARDED_)STATE_DICT export runs through the unshard machinery and
         # asserts flat params are GPU-resident; FSDP2 state_dict() only collects
@@ -1133,11 +1134,27 @@ class FSDPEngine(BaseEngine):
         :mod:`verl.workers.engine.utils`, the per-param entry builder is the
         :meth:`_hf_delta_entry` hook. Requires a prior
         :meth:`prime_delta_snapshots` call."""
+        self._reject_quantized_shard_export()
         from ..utils import hf_delta_export
 
         self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
         gen, _ = self.get_per_tensor_param_shard()
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        """Quantize the rollout-bound export, see :meth:`Engine.set_rollout_weight_quantizer`."""
+        self._rollout_weight_quantizer = quantizer
+
+    def _apply_rollout_weight_quantizer(self, per_tensor_param):
+        quantizer = getattr(self, "_rollout_weight_quantizer", None)
+        return quantizer(per_tensor_param) if quantizer is not None else per_tensor_param
+
+    def _reject_quantized_shard_export(self) -> None:
+        if getattr(self, "_rollout_weight_quantizer", None) is not None:
+            raise NotImplementedError(
+                "Per-shard rollout export does not support a quantized rollout: mx scales must be "
+                "computed on the full weight, and delta_sharded bypasses the trainer-side quantizer."
+            )
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         kimi_rollout_layout = kwargs.pop("rollout_layout", None)
@@ -1181,7 +1198,7 @@ class FSDPEngine(BaseEngine):
                 # restores the un-merged base weights on exit, so tensors must be
                 # materialized while the context is still open (inside the generator).
                 # Materializing after exit silently sends base weights without adapters.
-                return self._merged_lora_per_tensor_param(), None
+                return self._apply_rollout_weight_quantizer(self._merged_lora_per_tensor_param()), None
         else:
             # Kimi routed experts are already packed and Shard(0)-distributed
             # over the EP mesh.  Keep those physical DTensors in the online
@@ -1232,6 +1249,7 @@ class FSDPEngine(BaseEngine):
 
             per_tensor_param = iter_rollout_params()
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+            per_tensor_param = self._apply_rollout_weight_quantizer(per_tensor_param)
 
         if self._qat_enabled:
             from verl.utils.qat.quantizer import QATQuantizer

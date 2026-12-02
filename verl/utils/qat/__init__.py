@@ -47,12 +47,19 @@ from verl.utils.qat.core import (
     load_quantization_config,
 )
 
+from verl.utils.qat.ascend_mx import (
+    ASCEND_MX_SCHEMES,
+    AscendMxWeightExporter,
+)
+
 __all__ = [
     "QATConfig",
     "apply_qat",
     "load_quantization_config",
     "enable_qat_fuse",
     "invalidate_all_scales",
+    "ASCEND_MX_SCHEMES",
+    "AscendMxWeightExporter",
     "CompressedTensorsWeightQuantizer",
     "Fp8ConfigWeightQuantizer",
     "build_compressed_tensors_config",

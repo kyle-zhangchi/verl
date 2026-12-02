@@ -547,7 +547,13 @@ def dispatch_rollout_weight_quantizer(
     has_override = bool(linear or moe or config_file)
 
     hf_config = model_config.hf_config
-    if has_override:
+    if getattr(rollout_quantization, "method", None) == "ascend":
+        from verl.utils.qat.ascend_mx import ascend_quantization_config
+
+        if has_override or ignore:
+            raise ValueError("Ascend rollout takes its layer selection from quant_model_description.json")
+        quantization_config = ascend_quantization_config(model_config.local_path)
+    elif has_override:
         quantization_config = build_compressed_tensors_config(
             linear=linear,
             moe=moe,
@@ -571,6 +577,10 @@ def dispatch_rollout_weight_quantizer(
         return None
 
     quant_method = str(quantization_config.get("quant_method", "")).lower()
+    if quant_method == "ascend":
+        from verl.utils.qat.ascend_mx import AscendMxWeightExporter
+
+        return AscendMxWeightExporter.from_model_path(model_config.local_path)
     if quant_method == "compressed-tensors":
         qat_modes = qat_modes_for_config(quantization_config) if qat_mode is not None else set()
         if getattr(rollout_config, "name", None) == "sglang" and is_all_mxfp8_config(quantization_config):
