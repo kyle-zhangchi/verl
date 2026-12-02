@@ -8,13 +8,20 @@ parser = argparse.ArgumentParser()
 parser.add_argument("source", type=Path)
 parser.add_argument("target", type=Path)
 parser.add_argument("--code", type=Path, required=True)
+parser.add_argument("--precision", choices=("bf16", "w4a8"), default="w4a8")
 args = parser.parse_args()
 source = args.source.resolve(strict=True)
 target = args.target
 if target.resolve() == source:
     raise ValueError("Model view must be separate from the source checkpoint")
 target.mkdir(parents=True, exist_ok=True)
+if args.precision == "bf16" and (target / "quant_model_description.json").exists():
+    raise ValueError(f"BF16 requires a separate view without a ModelSlim descriptor: {target}")
 for src in source.iterdir():
+    if args.precision == "bf16" and (
+        src.name == "quant_model_description.json" or src.name.startswith("quant_model_weights")
+    ):
+        continue
     dst = target / src.name
     if src.is_file() and src.suffix == ".safetensors":
         if dst.is_symlink():
