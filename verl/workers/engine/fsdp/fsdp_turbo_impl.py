@@ -122,6 +122,23 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _is_ulysses_enabled(self):
         return self._parallel_state.is_group_enable("ulysses")
 
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        plan = self.fsdp_turbo_config.quantization.quantization_plan
+        if (
+            plan is None
+            or plan.quant_format != "W4A8"
+            or not plan.enable_fsdp_low_precision_all_gather
+            or plan.fsdp_low_precision_all_gather_mode != "on-demand"
+            or self._uses_fsdp2_cpu_offload_policy
+        ):
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        from fsdp_turbo.quantization.cache import weight_quant_cache_for_batch
+
+        # An actor batch may recompute the same expert across microbatches and
+        # backward. BaseEngine advances the optimizer after this call returns.
+        with weight_quant_cache_for_batch():
+            return super().forward_backward_batch(data, loss_function, forward_only)
+
     def _process_ulysses_config(self):
         if self.ulysses_sequence_parallel_size > 1:
             raise ValueError(
