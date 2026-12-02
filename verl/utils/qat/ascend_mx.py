@@ -189,7 +189,7 @@ class AscendMxWeightExporter:
 
     # ---------------------------------------------------------------- quantization
 
-    def _quantize(self, name: str, weight: torch.Tensor, scheme_name: str) -> Iterator[tuple[str, torch.Tensor]]:
+    def _quantize_matrix(self, name: str, weight: torch.Tensor, scheme_name: str) -> tuple[torch.Tensor, torch.Tensor]:
         if weight.dim() != 2:
             raise ValueError(f"{name}: Ascend microscaling expects 2D weights, got shape {tuple(weight.shape)}")
         if weight.dtype not in _HIGH_PRECISION_DTYPES:
@@ -215,8 +215,50 @@ class AscendMxWeightExporter:
         if scheme.packed_fp4 and quantized.dtype != torch.uint8:
             quantized = quantized.view(torch.uint8)
 
-        yield name, quantized.contiguous()
-        yield scale_name(name), scale[..., :groups].contiguous()
+        return quantized.contiguous(), scale[..., :groups].contiguous()
+
+    def _quantize(self, name: str, weight: torch.Tensor, scheme_name: str) -> Iterator[tuple[str, torch.Tensor]]:
+        packed, scales = self._quantize_matrix(name, weight, scheme_name)
+        yield name, packed
+        yield scale_name(name), scales
+
+    def _quantize_kimi_experts(
+        self, packed_name: str, tensor: torch.Tensor, first_expert: int
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        prefix, projection = packed_name.rsplit(".", 1)
+        if tensor.ndim != 3 or projection not in ("gate_up_proj", "down_proj"):
+            raise ValueError(f"Unexpected Kimi packed export {packed_name} with shape {tuple(tensor.shape)}")
+        projections = ("w1", "w3") if projection == "gate_up_proj" else ("w2",)
+        if tensor.size(2) % len(projections):
+            raise ValueError(f"Uneven packed projections for {packed_name}: {tuple(tensor.shape)}")
+        keys = [
+            f"{prefix}.{expert}.{proj}.weight"
+            for expert in range(first_expert, first_expert + tensor.size(0))
+            for proj in projections
+        ]
+        if not keys:
+            return
+        for key in keys:
+            if key not in self.description:
+                raise KeyError(f"Kimi routed expert missing from quantization description: {key}")
+        schemes = [self._scheme_for(key) for key in keys]
+        # The quantization axis stays K. Combining independent output rows
+        # reduces kernel launches without sharing a microscale across experts.
+        rows = tensor.transpose(1, 2).contiguous().view(-1, tensor.size(1))
+        rows_per_projection = tensor.size(2) // len(projections)
+        if all(scheme == "W4A8_MXFP" for scheme in schemes):
+            packed, scales = self._quantize_matrix(packed_name, rows, schemes[0])
+            for key, weight, scale in zip(
+                keys, packed.split(rows_per_projection), scales.split(rows_per_projection), strict=True
+            ):
+                yield key, weight
+                yield scale_name(key), scale
+        else:
+            for key, weight, scheme in zip(keys, rows.split(rows_per_projection), schemes, strict=True):
+                if scheme is None:
+                    yield key, weight
+                else:
+                    yield from self._quantize(key, weight, scheme)
 
     def __call__(self, weights) -> Iterator[tuple[str, torch.Tensor]]:
         from verl.utils.qat.compressed_tensors import _PACKED_EXPERTS, _unpack_experts
@@ -226,25 +268,7 @@ class AscendMxWeightExporter:
         for name, tensor in weights:
             packed_name, marker, offset = name.rpartition(KIMI_PACKED_LOCAL_MARKER)
             if marker:
-                prefix, projection = packed_name.rsplit(".", 1)
-                if tensor.ndim != 3 or projection not in ("gate_up_proj", "down_proj"):
-                    raise ValueError(f"Unexpected Kimi packed export {name} with shape {tuple(tensor.shape)}")
-                for expert_id, matrix in enumerate(tensor, start=int(offset)):
-                    if projection == "gate_up_proj":
-                        gate, up = matrix.chunk(2, dim=-1)
-                        projections = (("w1", gate), ("w3", up))
-                    else:
-                        projections = (("w2", matrix),)
-                    for suffix, block in projections:
-                        key = f"{prefix}.{expert_id}.{suffix}.weight"
-                        if key not in self.description:
-                            raise KeyError(f"Kimi routed expert missing from quantization description: {key}")
-                        value = block.T.contiguous()
-                        scheme = self._scheme_for(key)
-                        if scheme is None:
-                            yield key, value
-                        else:
-                            yield from self._quantize(key, value, scheme)
+                yield from self._quantize_kimi_experts(packed_name, tensor, int(offset))
                 continue
             packed = _PACKED_EXPERTS.match(name) if tensor.dim() == 3 else None
             scheme = self._scheme_for(name)
