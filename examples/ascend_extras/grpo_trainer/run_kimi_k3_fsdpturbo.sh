@@ -38,7 +38,7 @@ if ((turbo_ep_size <= 0 || rollout_tp_size <= 0 || rollout_dp_size <= 0 || turbo
     echo "Actor EP and rollout TP*DP must be positive and divide world size" >&2
     exit 2
 fi
-turbo_efsdp_size=$((turbo_fsdp_size / turbo_ep_size))
+turbo_efsdp_size=${TURBO_EFSDP_SIZE:-$((turbo_fsdp_size / turbo_ep_size))}
 visible_devices_default=$(seq -s, 0 $((npus_per_node - 1)))
 max_response_length=${VERL_MAX_RESPONSE_LENGTH:-512}
 rollout_max_num_seqs=${VERL_VLLM_MAX_NUM_SEQS:-32}
@@ -68,9 +68,14 @@ cann_python_site="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/p
 
 # The checkpoint's Python files are executable remote code. Keep actor and
 # rollout on the reviewed FSDP-Turbo implementation for every launch.
+precision="${KIMI_PRECISION:-bf16}"
+case "$precision" in
+    bf16|w4a8) ;;
+    *) echo "Unsupported KIMI_PRECISION=$precision" >&2; exit 2 ;;
+esac
 model_source=$model_path
-model_path="$PROJECT_ROOT/models/fsdpturbo-$(basename "$model_source")"
-python3 "$SCRIPT_DIR/prepare_kimi_k3_model.py" "$model_source" "$model_path" --code "$fsdp_turbo_path/fsdp_turbo/models/kimi"
+model_path="${KIMI_MODEL_VIEW:-$PROJECT_ROOT/models/fsdpturbo-${precision}-$(basename "$model_source")}"
+python3 "$SCRIPT_DIR/prepare_kimi_k3_model.py" "$model_source" "$model_path" --precision "$precision" --code "$fsdp_turbo_path/fsdp_turbo/models/kimi"
 
 export PYTHONPATH="${PROJECT_ROOT}/.python_deps/modelopt-0.46.0:${runtime_site}:${verl_path}:${vllm_path}:${vllm_ascend_path}:${fsdp_turbo_path}:${fsdp_turbo_path}/examples:${cann_python_site}"
 export FSDP_TURBO_ROOT="${fsdp_turbo_path}"
@@ -221,7 +226,7 @@ ROLLOUT_CONFIG=(
     actor_rollout_ref.rollout.free_cache_engine=True
     "actor_rollout_ref.rollout.enforce_eager=${rollout_enforce_eager}"
     actor_rollout_ref.rollout.enable_prefix_caching=False
-    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=256
+    "actor_rollout_ref.rollout.ignore_eos=${KIMI_BENCH_IGNORE_EOS:-false}"
     actor_rollout_ref.rollout.load_format=dummy
     actor_rollout_ref.rollout.logprobs_mode=processed_logprobs
     actor_rollout_ref.rollout.calculate_log_probs=True
@@ -229,6 +234,12 @@ ROLLOUT_CONFIG=(
     actor_rollout_ref.rollout.top_p=1.0
     actor_rollout_ref.rollout.top_k=-1
 )
+ipc_bucket_mb="${KIMI_IPC_BUCKET_MB:-256}"
+if [[ "$precision" == w4a8 ]]; then
+    ROLLOUT_CONFIG+=(actor_rollout_ref.rollout.quantization.method=ascend)
+    ipc_bucket_mb="${KIMI_IPC_BUCKET_MB:-1024}"
+fi
+ROLLOUT_CONFIG+=("actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=$ipc_bucket_mb")
 
 # Kimi MoE reload keeps the graph-captured runtime storage address stable, so
 # graph mode can survive weight updates without recapture. Eager remains an
@@ -247,8 +258,25 @@ esac
 # The actor and reference use the same model and sharding topology.
 fsdp_modules='{vision_tower.encoder.blocks.\{*\}:{},mm_projector:{},language_model.model.embed_tokens:{},language_model.model.layers.\{*\}.self_attn:{},language_model.model.layers.\{*\}.mlp:{},language_model.model.layers.\{*\}.block_sparse_moe:{},language_model.lm_head:{}}'
 FSDP_CONFIG=()
+expert_shard_placements='[[gate_up_proj,2],[down_proj,1]]'
+if [[ "$precision" == w4a8 || -n "${TURBO_EFSDP_SIZE:-}" ]]; then
+    expert_shard_placements='[[gate_up_proj,0],[down_proj,0]]'
+fi
 for role in actor ref; do
     prefix="actor_rollout_ref.$role"
+    if [[ "$precision" == w4a8 ]]; then
+        FSDP_CONFIG+=(
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.quant_recipe=mxfp8"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.quant_format=W4A8"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.block_size=32"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.converters=['quantize.moe.mx']"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.quant_apply_modules=['language_model.model.layers.{*}']"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.quant_ignored_modules=['language_model.model.layers.{*}.block_sparse_moe.shared_experts','language_model.model.layers.{*}.block_sparse_moe.shared_experts.*']"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.enable_fsdp_low_precision_all_gather=true"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.fsdp_low_precision_all_gather_mode=on-demand"
+            "++$prefix.fsdp_config.turbo_config.quantization.quantization_plan.quant_gmm=true"
+        )
+    fi
     FSDP_CONFIG+=(
         "$prefix.strategy=fsdp_turbo"
         "$prefix.fsdp_config.model_dtype=bfloat16"
@@ -263,7 +291,7 @@ for role in actor ref; do
         "$prefix.fsdp_config.turbo_config.distributed.expert_parallel_size=$turbo_ep_size"
         "+$prefix.fsdp_config.turbo_config.distributed.ep_plan.apply_modules=['language_model.model.layers.{*}.block_sparse_moe.experts']"
         "+$prefix.fsdp_config.turbo_config.distributed.ep_plan.dispatcher=custom_ep_forward_fused"
-        "++$prefix.fsdp_config.turbo_config.distributed.ep_plan.efsdp_shard_placements=[[gate_up_proj,2],[down_proj,1]]"
+        "++$prefix.fsdp_config.turbo_config.distributed.ep_plan.efsdp_shard_placements=$expert_shard_placements"
         "$prefix.fsdp_config.turbo_config.distributed.expert_fully_shard_parallel_size=$turbo_efsdp_size"
         "+$prefix.fsdp_config.turbo_config.distributed.ep_plan.apply_efsdp_modules=['language_model.model.layers.{*}.block_sparse_moe.experts']"
         "$prefix.fsdp_config.reshard_after_forward=True"
