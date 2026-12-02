@@ -75,7 +75,14 @@ case "$precision" in
 esac
 model_source=$model_path
 model_path="${KIMI_MODEL_VIEW:-$PROJECT_ROOT/models/fsdpturbo-${precision}-$(basename "$model_source")}"
-python3 "$SCRIPT_DIR/prepare_kimi_k3_model.py" "$model_source" "$model_path" --precision "$precision" --code "$fsdp_turbo_path/fsdp_turbo/models/kimi"
+if [[ "${KIMI_PROFILE_CHECK:-0}" == 1 ]]; then
+    test -r "$model_source/config.json"
+    if [[ "$precision" == w4a8 ]]; then
+        test -r "$model_source/quant_model_description.json"
+    fi
+else
+    python3 "$SCRIPT_DIR/prepare_kimi_k3_model.py" "$model_source" "$model_path" --precision "$precision" --code "$fsdp_turbo_path/fsdp_turbo/models/kimi"
+fi
 
 export PYTHONPATH="${PROJECT_ROOT}/.python_deps/modelopt-0.46.0:${runtime_site}:${verl_path}:${vllm_path}:${vllm_ascend_path}:${fsdp_turbo_path}:${fsdp_turbo_path}/examples:${cann_python_site}"
 export FSDP_TURBO_ROOT="${fsdp_turbo_path}"
@@ -96,7 +103,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 export MULTI_STREAM_MEMORY_REUSE="${MULTI_STREAM_MEMORY_REUSE:-1}"
 export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1}"
 export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
-export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-enp48s3u1u1}"
+export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-data0.172}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${HCCL_SOCKET_IFNAME}}"
 export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-auto}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
@@ -124,10 +131,12 @@ fi
 
 rollout_data_dir="${VERL_ROLLOUT_DATA_DIR:-${PROJECT_ROOT}/rollout_dump/${start_time}}"
 training_log_dir="${PROJECT_ROOT}/verl/logs"
-mkdir -p "${rollout_data_dir}" "${training_log_dir}"
+if [[ "${KIMI_PROFILE_CHECK:-0}" != 1 ]]; then
+    mkdir -p "${rollout_data_dir}" "${training_log_dir}"
+fi
 training_log="${training_log_dir}/${exp_name}.log"
 training_logs=("$training_log")
-if [[ -n "${KIMI_SHARED_TRAIN_LOG_DIR:-}" ]]; then
+if [[ "${KIMI_PROFILE_CHECK:-0}" != 1 && -n "${KIMI_SHARED_TRAIN_LOG_DIR:-}" ]]; then
     shared_log="$KIMI_SHARED_TRAIN_LOG_DIR/${training_log##*/}"
     if (set -o noclobber; : > "$shared_log") 2>/dev/null; then
         training_logs+=("$shared_log")
@@ -336,19 +345,25 @@ echo "Kimi batches: train=${train_batch_size} rollout_n=${rollout_n} effective=$
 echo "Kimi training log: ${training_log}"
 
 cd "${verl_path}"
-python3 -m verl.trainer.main_ppo \
-    --config-path=config \
-    --config-name=ppo_trainer.yaml \
-    model_engine=dp \
-    algorithm.adv_estimator=grpo \
-    algorithm.use_kl_in_reward=False \
-    algorithm.rollout_correction.bypass_mode=False \
-    "${DATA_CONFIG[@]}" \
-    "${MODEL_CONFIG[@]}" \
-    "${ACTOR_CONFIG[@]}" \
-    "${ROLLOUT_CONFIG[@]}" \
-    "${FSDP_CONFIG[@]}" \
-    "${TRAINER_CONFIG[@]}" \
-    "${RAY_CONFIG[@]}" \
-    "${KIMI_RAY_ARGS[@]}" \
-    "$@" 2>&1 | tee "${training_logs[@]}"
+train_overrides=(
+    model_engine=dp
+    algorithm.adv_estimator=grpo
+    algorithm.use_kl_in_reward=False
+    algorithm.rollout_correction.bypass_mode=False
+    "${DATA_CONFIG[@]}"
+    "${MODEL_CONFIG[@]}"
+    "${ACTOR_CONFIG[@]}"
+    "${ROLLOUT_CONFIG[@]}"
+    "${FSDP_CONFIG[@]}"
+    "${TRAINER_CONFIG[@]}"
+    "${RAY_CONFIG[@]}"
+    "${KIMI_RAY_ARGS[@]}"
+    "$@"
+)
+
+if [[ "${KIMI_PROFILE_CHECK:-0}" == 1 ]]; then
+    exec python3 -I -B "${KIMI_PROFILE_PACKAGE:?Set the Kimi recipe examples directory}/check-config.py" \
+        "$PROJECT_ROOT/verl/verl/trainer/config" "${train_overrides[@]}"
+fi
+python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_trainer.yaml \
+    "${train_overrides[@]}" 2>&1 | tee "${training_logs[@]}"
