@@ -1395,7 +1395,7 @@ class PPOTrainer(ABC):
     def _start_rollout_profiling(self) -> None:
         """Start rollout profiling."""
         for manager in self._rollout_server_managers():
-            manager.start_profile()
+            manager.start_profile(profile_prefix=f"step_{self.global_steps}")
 
     def _stop_rollout_profiling(self) -> None:
         """Stop rollout profiling."""

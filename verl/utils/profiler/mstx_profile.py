@@ -186,15 +186,19 @@ class NPUProfiler(DistProfiler):
         self.profile_level = tool_config.level
         self.profile_save_path = config.save_path
         self.analysis = tool_config.analysis
+        self.profile_step = None
 
     def start(self, **kwargs):
         role = kwargs.get("role", None)
+        step = kwargs.get("profile_step")
+        self.profile_step = None if step is None else f"step_{step}"
         if not self.discrete and NPUProfiler._define_count == 0:
             self.profile_npu = get_npu_profiler(
                 contents=self.profile_contents,
                 profile_level=self.profile_level,
                 profile_save_path=self.profile_save_path,
                 analysis=self.analysis,
+                profile_step=self.profile_step,
                 role=role,
             )
             self.profile_npu.start()
@@ -249,6 +253,7 @@ class NPUProfiler(DistProfiler):
                         profile_level=self.profile_level,
                         profile_save_path=self.profile_save_path,
                         analysis=self.analysis,
+                        profile_step=self.profile_step,
                         role=role,
                     )
                     profile_npu.start()
