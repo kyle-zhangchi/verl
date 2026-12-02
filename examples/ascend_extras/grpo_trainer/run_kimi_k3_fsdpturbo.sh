@@ -126,6 +126,15 @@ rollout_data_dir="${VERL_ROLLOUT_DATA_DIR:-${PROJECT_ROOT}/rollout_dump/${start_
 training_log_dir="${PROJECT_ROOT}/verl/logs"
 mkdir -p "${rollout_data_dir}" "${training_log_dir}"
 training_log="${training_log_dir}/${exp_name}.log"
+training_logs=("$training_log")
+if [[ -n "${KIMI_SHARED_TRAIN_LOG_DIR:-}" ]]; then
+    shared_log="$KIMI_SHARED_TRAIN_LOG_DIR/${training_log##*/}"
+    if (set -o noclobber; : > "$shared_log") 2>/dev/null; then
+        training_logs+=("$shared_log")
+    else
+        echo "Shared training log unavailable or already exists: $shared_log" >&2
+    fi
+fi
 
 max_prompt_length=1024
 rollout_multimodal_token_margin="${VERL_VLLM_MULTIMODAL_TOKEN_MARGIN:-16384}"
@@ -342,4 +351,4 @@ python3 -m verl.trainer.main_ppo \
     "${TRAINER_CONFIG[@]}" \
     "${RAY_CONFIG[@]}" \
     "${KIMI_RAY_ARGS[@]}" \
-    "$@" 2>&1 | tee "${training_log}"
+    "$@" 2>&1 | tee "${training_logs[@]}"
