@@ -60,6 +60,12 @@ def _local_spec(name: str, tensor: torch.Tensor) -> _TensorSpec:
         local_shape = _as_shape(tensor.shape)
         global_offset = (0,) * len(local_shape)
 
+    # Fill views of the actual master storage. Slices of a quantization wrapper
+    # may materialize contiguous temporary tensors, losing checkpoint writes.
+    from fsdp_turbo.quantization.core.pre_quant_weight import PreQuantWeight
+
+    if isinstance(local_tensor, PreQuantWeight):
+        local_tensor = local_tensor._tensor
     global_shape = _as_shape(tensor.shape)
     if _as_shape(local_tensor.shape) != local_shape:
         raise RuntimeError(
