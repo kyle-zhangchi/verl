@@ -79,6 +79,9 @@ if [[ "${KIMI_PROFILE_CHECK:-0}" == 1 ]]; then
     test -r "$model_source/config.json"
     if [[ "$precision" == w4a8 ]]; then
         test -r "$model_source/quant_model_description.json"
+    elif [[ -e "$model_path/quant_model_description.json" ]]; then
+        echo "BF16 requires a separate view without a ModelSlim descriptor: $model_path" >&2
+        exit 2
     fi
 else
     python3 "$SCRIPT_DIR/prepare_kimi_k3_model.py" "$model_source" "$model_path" --precision "$precision" --code "$fsdp_turbo_path/fsdp_turbo/models/kimi"
@@ -148,7 +151,13 @@ fi
 max_prompt_length=1024
 rollout_multimodal_token_margin="${VERL_VLLM_MULTIMODAL_TOKEN_MARGIN:-16384}"
 rollout_max_model_len="${VERL_VLLM_MAX_MODEL_LEN:-$((max_prompt_length + max_response_length + rollout_multimodal_token_margin))}"
-ppo_max_token_len=$(((max_prompt_length + max_response_length) / 2))
+default_max_tokens=$(((max_prompt_length + max_response_length) / 2))
+actor_max_tokens="${VERL_KIMI_ACTOR_MAX_TOKENS:-$default_max_tokens}"
+ref_max_tokens="${VERL_KIMI_REF_MAX_TOKENS:-$default_max_tokens}"
+if [[ ! "$actor_max_tokens" =~ ^[1-9][0-9]*$ || ! "$ref_max_tokens" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Kimi actor and ref token limits must be positive integers." >&2
+    exit 2
+fi
 
 RAY_CONFIG=()
 while IFS= read -r name; do
@@ -216,7 +225,7 @@ ACTOR_CONFIG=(
     actor_rollout_ref.actor.kl_loss_coef=0.01
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
     actor_rollout_ref.actor.use_dynamic_bsz=True
-    "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ppo_max_token_len}"
+    "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_max_tokens}"
 )
 
 ROLLOUT_CONFIG=(
@@ -334,13 +343,13 @@ FSDP_CONFIG+=(
     '+actor_rollout_ref.actor.fsdp_config.turbo_config.memory.recompute_plan=["language_model.model.layers.{*}","vision_tower.encoder.blocks.{*}"]'
     actor_rollout_ref.ref.fsdp_config.wrap_policy.min_num_params=0
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1
-    "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$ppo_max_token_len"
+    "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$ref_max_tokens"
 )
 
 echo "Kimi run: mode=${run_mode} experiment=${exp_name} model=${model_path} steps=${total_training_steps}"
 echo "Kimi offload: actor_policy=False actor_param=False actor_optimizer=False ref_config_policy=False ref_forward_only_runtime_policy=True"
 echo "Kimi topology: nodes=${nnodes} NPU/node=${npus_per_node} FSDP=${turbo_fsdp_size} EP=${turbo_ep_size} eFSDP=${turbo_efsdp_size} rollout_TP=${rollout_tp_size} rollout_DP=${rollout_dp_size} rollout_EP=${rollout_ep_size}"
-echo "Kimi sequence: prompt=${max_prompt_length} response=${max_response_length} multimodal_margin=${rollout_multimodal_token_margin} model_len=${rollout_max_model_len} actor_ref_tokens_per_gpu=${ppo_max_token_len}"
+echo "Kimi sequence: prompt=${max_prompt_length} response=${max_response_length} multimodal_margin=${rollout_multimodal_token_margin} model_len=${rollout_max_model_len} actor_tokens_per_gpu=${actor_max_tokens} ref_tokens_per_gpu=${ref_max_tokens}"
 echo "Kimi batches: train=${train_batch_size} rollout_n=${rollout_n} effective=$((train_batch_size * rollout_n)) ppo_mini=${ppo_mini_batch_size} micro_per_gpu=1 max_num_seqs=${rollout_max_num_seqs} max_batched_tokens=${rollout_max_num_batched_tokens}"
 echo "Kimi training log: ${training_log}"
 
