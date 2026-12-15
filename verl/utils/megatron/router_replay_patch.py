@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import inspect
+import os
 import types
 import warnings
 from enum import Enum
@@ -181,6 +182,12 @@ def _patched_topk_routing_with_score_function(
     """
     num_tokens, num_experts = logits.shape
 
+    align_training = (
+        router_replay is None
+        and logits.device.type == "npu"
+        and os.environ.get("VERL_ASCEND_TRAIN_ROLLOUT_ALIGNMENT") == "1"
+    )
+
     def _compute_topk(scores, topk, num_groups=None, group_topk=None):
         if group_topk:
             return group_limited_topk(
@@ -192,7 +199,7 @@ def _patched_topk_routing_with_score_function(
                 group_topk=group_topk,
             )
         else:
-            return torch.topk(scores, k=topk, dim=1)
+            return torch.topk(scores, k=topk, dim=1, sorted=not align_training)
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
         if router_replay is None:
@@ -211,7 +218,12 @@ def _patched_topk_routing_with_score_function(
             probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
         else:
             scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
-            probs = torch.softmax(scores, dim=-1, dtype=torch.float32).type_as(logits)
+            if align_training:
+                from verl.workers.independent_gate_normalize import normalize_expert_scores
+
+                probs = normalize_expert_scores(scores).type_as(logits)
+            else:
+                probs = torch.softmax(scores, dim=-1, dtype=torch.float32).type_as(logits)
     elif score_function == "sigmoid":
         scores = torch.sigmoid(logits.float()).type_as(logits)
         if expert_bias is not None:

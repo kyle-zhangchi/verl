@@ -228,11 +228,20 @@ class MegatronEngine(BaseEngine):
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
         logger.info(f"enable_routing_replay in MegatronEngine: {self.enable_routing_replay}")
-        if self.enable_routing_replay:
+        from verl.utils.device import is_cuda_available, is_npu_available
+
+        self.ascend_train_rollout_alignment = (
+            is_npu_available
+            and getattr(self.model_config.hf_config, "model_type", None) == "qwen3_moe"
+            and os.environ.get("VERL_ASCEND_TRAIN_ROLLOUT_ALIGNMENT") == "1"
+        )
+        if self.ascend_train_rollout_alignment and self.engine_config.use_fused_kernels:
+            raise ValueError("Ascend train-rollout alignment requires the unfused Megatron model forward.")
+        if self.enable_routing_replay or self.ascend_train_rollout_alignment:
             apply_router_replay_patch()
+        if self.enable_routing_replay:
             self.mini_layer_topk_idx_list = []
         # Apply checkpoint patch for MoE models
-        from verl.utils.device import is_cuda_available, is_npu_available
 
         if is_npu_available and __version__ >= "0.16.0":
             from verl.models.mcore.patch import apply_mtp_inference_patch
@@ -1200,6 +1209,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
         temperature[temperature <= 0] = 1e-8
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
         logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
+        if self.ascend_train_rollout_alignment:
+            # Keep the same vocabulary shape as rollout and mask the unused tail.
+            vocab_limit = len(self.model_config.tokenizer)
+            local_width = logits.shape[-1]
+            rank_start = mpu.get_tensor_model_parallel_rank() * local_width
+            local_limit = max(0, min(local_width, vocab_limit - rank_start))
+            if local_limit < local_width:
+                logits[..., local_limit:] = torch.finfo(logits.dtype).min
         ret = {}
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
         if calculate_sum_pi_squared:
@@ -1241,10 +1258,15 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 )
             )
         if not distillation_only:
-            # the cross entropy shifts fp32 logits in place; the score centering hook re-reads them in backward
-            ret["log_probs"] = vocab_parallel_log_probs_from_logits(
-                logits_bak.clone() if score_centering else logits_bak, label
-            )
+            if self.ascend_train_rollout_alignment:
+                from verl.workers.engine.megatron.actor_selected_logp import selected_logp
+
+                ret["log_probs"] = selected_logp(logits_bak, label, self.model_config.hf_config.vocab_size)
+            else:
+                # Score centering reuses logits after the in-place cross entropy.
+                ret["log_probs"] = vocab_parallel_log_probs_from_logits(
+                    logits_bak.clone() if score_centering else logits_bak, label
+                )
 
         return ret
 
