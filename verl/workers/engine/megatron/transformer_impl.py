@@ -1328,6 +1328,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
         loss_mask = model_inputs["loss_mask"]
 
         unwrapped_model = unwrap_model(model)
+        if self.ascend_train_rollout_alignment:
+            from verl.workers.actor_tiled_true_attention import configure as configure_causal_tiles
+
+            configure_causal_tiles(unwrapped_model)
         cp_layout = self._get_context_parallel_layout(unwrapped_model)
         if hasattr(unwrapped_model, "vp_stage"):
             vp_rank = unwrapped_model.vp_stage
