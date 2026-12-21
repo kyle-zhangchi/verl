@@ -675,6 +675,73 @@ def _estimate_hy_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
     return flops_achieved
 
 
+def _estimate_kimi_k3_flops(config, tokens_sum, batch_seqlens, delta_time):
+    """Fwd+bwd FLOPs for Kimi-K3: hybrid KDA/MLA attention + pruned shared/routed MoE.
+
+    Routed experts are `routed_expert_hidden_size x moe_intermediate_size` wide and
+    only `topk` of `num_experts` are active per token; shared experts are
+    `num_shared_experts * moe_intermediate_size` wide and always active.
+    """
+    cfg = getattr(config, "text_config", config)
+    h = cfg.hidden_size
+    V = cfg.vocab_size
+    L = cfg.num_hidden_layers
+    dense_layers = getattr(cfg, "first_k_dense_replace", 0) or 0
+    moe_layers = L - dense_layers
+    E = getattr(cfg, "num_experts", None) or getattr(cfg, "n_routed_experts", 16)
+    topk = (getattr(cfg, "num_experts_per_tok", None)
+            or getattr(cfg, "moe_topk", None) or 8)
+    shared = getattr(cfg, "num_shared_experts", None)
+    if shared is None:
+        shared = getattr(cfg, "n_shared_experts", 0) or 0
+    moe_inter = getattr(cfg, "moe_intermediate_size", 3072)
+    routed_h = getattr(cfg, "routed_expert_hidden_size", h)
+
+    # per MoE layer (active params per token)
+    moe_layer_N = (
+        3 * routed_h * moe_inter * topk          # active routed experts (gate/up/down)
+        + 3 * h * moe_inter * shared             # shared experts
+        + 2 * h * routed_h                       # routed up/down projections
+        + h * E                                  # router gate
+    )
+    dense_layer_N = 3 * h * cfg.intermediate_size
+
+    # full-attention (MLA-style) layer params
+    q_head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+    if getattr(cfg, "q_lora_rank", None) is None:
+        full_attn_N = h * cfg.num_attention_heads * q_head_dim
+    else:
+        full_attn_N = h * cfg.q_lora_rank + cfg.num_attention_heads * q_head_dim * cfg.q_lora_rank
+    full_attn_N += h * (cfg.kv_lora_rank + cfg.qk_rope_head_dim)
+    full_attn_N += (cfg.num_attention_heads
+                    * (q_head_dim - cfg.qk_rope_head_dim + cfg.v_head_dim)
+                    * cfg.kv_lora_rank)
+    full_attn_N += cfg.num_attention_heads * cfg.v_head_dim * h
+
+    # KDA (linear attention) layer params: b_proj / f_a / f_b / g_proj
+    la = getattr(cfg, "linear_attn_config", None) or {}
+    nh = la.get("num_heads", cfg.num_attention_heads)
+    hd = la.get("head_dim", q_head_dim)
+    kda_N = h * nh * hd + h * nh + h * hd + hd * nh * hd
+    n_kda = len(la.get("kda_layers") or [])
+    n_full = len(la.get("full_attn_layers") or [])
+    if n_kda + n_full == 0:
+        n_kda, n_full = 0, L
+
+    N = (moe_layers * moe_layer_N
+         + dense_layers * dense_layer_N
+         + n_kda * kda_N
+         + n_full * full_attn_N
+         + 2 * V * h)                            # embed + lm_head
+    flops = 6 * N * tokens_sum                    # fwd + bwd
+
+    # quadratic attention term, only for the full-attention layers
+    seq2 = sum(s * s for s in batch_seqlens) * max(1, n_full)
+    flops += 3 * seq2 * (q_head_dim + cfg.v_head_dim) * cfg.num_attention_heads
+
+    return flops / delta_time / 1e12
+
+
 ESTIMATE_FUNC = {
     "qwen2": _estimate_qwen2_flops,
     "llama": _estimate_qwen2_flops,
@@ -698,6 +765,7 @@ ESTIMATE_FUNC = {
     "gpt_oss": _estimate_gpt_oss_flops,
     "mimo": _estimate_qwen2_flops,
     "hy_v3": _estimate_hy_v3_flops,
+    "kimi_k3": _estimate_kimi_k3_flops,
 }
 
 
